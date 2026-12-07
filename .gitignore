@@ -1,0 +1,9 @@
+.DS_Store
+
+# built app bundle and intermediate products
+packages/dsh-pet-desktop/dist/
+*.swiftmodule
+.build/
+
+# local logs
+*.log
