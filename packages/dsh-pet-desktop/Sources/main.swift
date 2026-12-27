@@ -68,6 +68,86 @@ enum DiskProbe {
     }
 }
 
+struct MemoryInfo {
+    let total: Int64
+    let used: Int64
+}
+
+enum MemoryProbe {
+    static func read() -> MemoryInfo? {
+        let total = Int64(ProcessInfo.processInfo.physicalMemory)
+        let host = mach_host_self()
+        var pageSize: vm_size_t = 0
+        guard total > 0,
+              host_page_size(host, &pageSize) == KERN_SUCCESS,
+              pageSize > 0 else { return nil }
+
+        var stats = vm_statistics64_data_t()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size
+        )
+        let result = withUnsafeMutablePointer(to: &stats) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics64(host, HOST_VM_INFO64, $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return nil }
+
+        // Same accounting as Activity Monitor's "Memory Used":
+        // anonymous (internal minus purgeable) + wired + compressed.
+        let page = Int64(pageSize)
+        let anonymous = max(0, Int64(stats.internal_page_count) - Int64(stats.purgeable_count))
+        let used = (anonymous + Int64(stats.wire_count) + Int64(stats.compressor_page_count)) * page
+        return MemoryInfo(total: total, used: min(used, total))
+    }
+}
+
+struct CPUInfo {
+    let usagePercent: Int
+    let cores: Int
+}
+
+final class CPUProbe {
+    private var previous: [UInt32] = []
+
+    func read() -> CPUInfo? {
+        var cpuCount: natural_t = 0
+        var info: processor_info_array_t?
+        var infoCount: mach_msg_type_number_t = 0
+        let host = mach_host_self()
+        let result = host_processor_info(host, PROCESSOR_CPU_LOAD_INFO, &cpuCount, &info, &infoCount)
+        guard result == KERN_SUCCESS, let info else { return nil }
+        defer {
+            vm_deallocate(
+                mach_task_self_,
+                vm_address_t(bitPattern: info),
+                vm_size_t(infoCount) * vm_size_t(MemoryLayout<integer_t>.size)
+            )
+        }
+
+        let stride = Int(CPU_STATE_MAX)
+        let cores = Int(cpuCount)
+        guard cores > 0, stride > 0, Int(infoCount) >= cores * stride else { return nil }
+
+        let current = (0..<(cores * stride)).map { UInt32(bitPattern: info[$0]) }
+        defer { previous = current }
+        guard previous.count == current.count else { return nil }
+
+        var busy: UInt64 = 0
+        var total: UInt64 = 0
+        for index in current.indices {
+            let delta = current[index] >= previous[index] ? UInt64(current[index] - previous[index]) : 0
+            total += delta
+            if index % stride != Int(CPU_STATE_IDLE) { busy += delta }
+        }
+        guard total > 0 else { return nil }
+        return CPUInfo(
+            usagePercent: Int((Double(busy) / Double(total) * 100).rounded()),
+            cores: cores
+        )
+    }
+}
+
 let petCatalog: [(id: String, name: String)] = [
     ("pikachu", "皮卡丘"),
     ("bulbasaur", "妙蛙种子"),
@@ -220,6 +300,12 @@ func taskRank(_ task: PetTask) -> Int {
     }
 }
 
+func petState(for task: PetTask) -> PetState {
+    // The bridge publishes "running"; the view enum calls the same state "working".
+    if task.state == "running" { return .working }
+    return PetState(rawValue: task.state) ?? .idle
+}
+
 // MARK: - Pet view
 
 final class PetView: NSView {
@@ -229,6 +315,8 @@ final class PetView: NSView {
     var phase: Double = 0
     var celebrateStart: TimeInterval = 0
     var diskAlertStart: TimeInterval = 0
+    var memoryAlertStart: TimeInterval = 0
+    var cpuAlertStart: TimeInterval = 0
 
     var onActivate: ((NSEvent) -> Void)?
     var onMoved: (() -> Void)?
@@ -293,7 +381,9 @@ final class PetView: NSView {
         let now = Date().timeIntervalSince1970
         let taskElapsed = celebrateStart > 0 ? now - celebrateStart : Double.infinity
         let diskElapsed = diskAlertStart > 0 ? now - diskAlertStart : Double.infinity
-        let hopElapsed = min(taskElapsed, diskElapsed)
+        let memoryElapsed = memoryAlertStart > 0 ? now - memoryAlertStart : Double.infinity
+        let cpuElapsed = cpuAlertStart > 0 ? now - cpuAlertStart : Double.infinity
+        let hopElapsed = min(taskElapsed, min(diskElapsed, min(memoryElapsed, cpuElapsed)))
         let taskCelebrating = taskElapsed >= 0 && taskElapsed < 1.8
         if hopElapsed >= 0, hopElapsed < 1.8 {
             let damping = max(0.25, 1.0 - hopElapsed / 2.0)
@@ -336,24 +426,34 @@ final class TaskListView: NSView {
     var placeholder: String?
     var diskLine: String?
     var diskTone: Int = 0
+    var memoryLine: String?
+    var memoryTone: Int = 0
+    var cpuLine: String?
+    var cpuTone: Int = 0
     var onDismiss: ((PetTask) -> Void)?
 
     static let rowHeight: CGFloat = 22
     static let verticalPadding: CGFloat = 8
-    static let footerHeight: CGFloat = 20
+    static let footerRowHeight: CGFloat = 20
     static let titleFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
     static let stateFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
     static let markFont = NSFont.systemFont(ofSize: 11, weight: .bold)
 
-    static func contentHeight(rowCount: Int, hasFooter: Bool) -> CGFloat {
+    static func contentHeight(rowCount: Int, footerLines: Int) -> CGFloat {
         verticalPadding * 2
             + CGFloat(max(1, rowCount)) * rowHeight
-            + (hasFooter ? footerHeight : 0)
+            + CGFloat(footerLines) * footerRowHeight
     }
 
-    static func preferredWidth(tasks: [PetTask], placeholder: String?, diskLine: String?) -> CGFloat {
+    static func preferredWidth(
+        tasks: [PetTask],
+        placeholder: String?,
+        diskLine: String?,
+        memoryLine: String?,
+        cpuLine: String?
+    ) -> CGFloat {
         var measurements: [CGFloat] = tasks.map { task in
-            let state = PetState(rawValue: task.state) ?? .idle
+            let state = petState(for: task)
             let title = (truncate(task.title, 20) as NSString).size(withAttributes: [.font: titleFont]).width
             let label = (stateText(for: task, state: state) as NSString).size(withAttributes: [.font: stateFont]).width
             return 24 + title + 14 + label + 22
@@ -361,8 +461,8 @@ final class TaskListView: NSView {
         if let placeholder {
             measurements.append((placeholder as NSString).size(withAttributes: [.font: titleFont]).width + 32)
         }
-        if let diskLine {
-            measurements.append((diskLine as NSString).size(withAttributes: [.font: stateFont]).width + 40)
+        for line in [diskLine, memoryLine, cpuLine].compactMap({ $0 }) {
+            measurements.append((line as NSString).size(withAttributes: [.font: stateFont]).width + 40)
         }
         return min(360, max(150, measurements.max() ?? 150))
     }
@@ -392,7 +492,12 @@ final class TaskListView: NSView {
     }
 
     private func drawFooter() {
-        guard let diskLine else { return }
+        var lines: [(text: String, tone: Int)] = []
+        if let cpuLine { lines.append((cpuLine, cpuTone)) }
+        if let memoryLine { lines.append((memoryLine, memoryTone)) }
+        if let diskLine { lines.append((diskLine, diskTone)) }
+        guard !lines.isEmpty else { return }
+
         let rowsBottom = bounds.height - Self.verticalPadding - CGFloat(max(1, tasks.count)) * Self.rowHeight
         let divider = NSBezierPath()
         divider.move(to: NSPoint(x: 10, y: rowsBottom - 0.5))
@@ -401,20 +506,23 @@ final class TaskListView: NSView {
         divider.lineWidth = 1
         divider.stroke()
 
-        let toneColor: NSColor = diskTone == 2 ? .systemRed : diskTone == 1 ? .systemOrange : .secondaryLabelColor
-        let mark = diskTone > 0 ? "!" : "·"
-        (mark as NSString).draw(
-            at: NSPoint(x: 10, y: Self.verticalPadding),
-            withAttributes: [.font: Self.markFont, .foregroundColor: toneColor]
-        )
-        (diskLine as NSString).draw(
-            at: NSPoint(x: 24, y: Self.verticalPadding),
-            withAttributes: [.font: Self.stateFont, .foregroundColor: toneColor]
-        )
+        for (index, line) in lines.enumerated() {
+            let y = Self.verticalPadding + CGFloat(index) * Self.footerRowHeight
+            let toneColor: NSColor = line.tone == 2 ? .systemRed : line.tone == 1 ? .systemOrange : .secondaryLabelColor
+            let mark = line.tone > 0 ? "!" : "·"
+            (mark as NSString).draw(
+                at: NSPoint(x: 10, y: y),
+                withAttributes: [.font: Self.markFont, .foregroundColor: toneColor]
+            )
+            (line.text as NSString).draw(
+                at: NSPoint(x: 24, y: y),
+                withAttributes: [.font: Self.stateFont, .foregroundColor: toneColor]
+            )
+        }
     }
 
     private func drawRow(_ task: PetTask, index: Int) {
-        let state = PetState(rawValue: task.state) ?? .idle
+        let state = petState(for: task)
         let rowBottom = bounds.height - Self.verticalPadding - CGFloat(index + 1) * Self.rowHeight
 
         if state == .done {
@@ -492,6 +600,15 @@ final class PetController: NSObject {
     private var diskTone: Int = 0
     private var diskAlertStart: TimeInterval = 0
     private var diskTimer: Timer?
+    private var memoryText: String = ""
+    private var memoryTone: Int = 0
+    private var memoryAlertStart: TimeInterval = 0
+    private var memoryTimer: Timer?
+    private var cpuText: String = ""
+    private var cpuTone: Int = 0
+    private var cpuAlertStart: TimeInterval = 0
+    private var cpuTimer: Timer?
+    private let cpuProbe = CPUProbe()
     private var hotKeyRef: EventHotKeyRef?
     private var hotKeyHandler: EventHandlerRef?
 
@@ -513,6 +630,8 @@ final class PetController: NSObject {
         buildStatusItem()
         restorePosition()
         refreshDisk()
+        refreshMemory()
+        refreshCPU()
         poll()
         startTimers()
         installHotKey()
@@ -562,7 +681,7 @@ final class PetController: NSObject {
     }
 
     private func buildTaskPanel() {
-        let size = NSSize(width: 200, height: TaskListView.contentHeight(rowCount: 1, hasFooter: true))
+        let size = NSSize(width: 200, height: TaskListView.contentHeight(rowCount: 1, footerLines: 3))
         taskPanel = NSPanel(
             contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -665,6 +784,53 @@ final class PetController: NSObject {
         refresh()
     }
 
+    private func refreshMemory() {
+        if let info = MemoryProbe.read() {
+            let usedBytes = max(0, info.used)
+            let totalBytes = max(1, info.total)
+            let usedPercent = Int((Double(usedBytes) / Double(totalBytes) * 100).rounded())
+            let usedText = ByteCountFormatter.string(fromByteCount: usedBytes, countStyle: .memory)
+            let totalText = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .memory)
+            let tone = usedPercent >= 90 ? 2 : (usedPercent >= 80 ? 1 : 0)
+            switch tone {
+            case 2:
+                memoryText = "内存紧张 · 已用 \(usedText) / \(totalText)"
+            case 1:
+                memoryText = "内存偏高 · 已用 \(usedText) / \(totalText)"
+            default:
+                memoryText = "内存 \(usedPercent)% 已用 · \(usedText) / \(totalText)"
+            }
+            if tone > memoryTone {
+                memoryAlertStart = Date().timeIntervalSince1970
+                debugLog("memory alert tone=\(tone) used=\(usedText)")
+            }
+            memoryTone = tone
+            debugLog("memory used=\(usedBytes) total=\(totalBytes) percent=\(usedPercent) tone=\(tone)")
+        }
+        refresh()
+    }
+
+    private func refreshCPU() {
+        if let info = cpuProbe.read() {
+            let tone = info.usagePercent >= 90 ? 2 : (info.usagePercent >= 80 ? 1 : 0)
+            switch tone {
+            case 2:
+                cpuText = "CPU 紧张 · \(info.usagePercent)% · \(info.cores) 核"
+            case 1:
+                cpuText = "CPU 偏高 · \(info.usagePercent)% · \(info.cores) 核"
+            default:
+                cpuText = "CPU \(info.usagePercent)% 使用 · \(info.cores) 核"
+            }
+            if tone > cpuTone {
+                cpuAlertStart = Date().timeIntervalSince1970
+                debugLog("cpu alert tone=\(tone) usage=\(info.usagePercent)%")
+            }
+            cpuTone = tone
+            debugLog("cpu usage=\(info.usagePercent)% cores=\(info.cores) tone=\(tone)")
+        }
+        refresh()
+    }
+
     private func installHotKey() {
         var eventType = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
@@ -733,6 +899,16 @@ final class PetController: NSObject {
             self?.refreshDisk()
         }
         RunLoop.main.add(diskTimer!, forMode: .common)
+
+        memoryTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+            self?.refreshMemory()
+        }
+        RunLoop.main.add(memoryTimer!, forMode: .common)
+
+        cpuTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            self?.refreshCPU()
+        }
+        RunLoop.main.add(cpuTimer!, forMode: .common)
     }
 
     private func poll() {
@@ -832,17 +1008,32 @@ final class PetController: NSObject {
         petView.petId = petId
         petView.celebrateStart = celebrateStart
         petView.diskAlertStart = diskAlertStart
+        petView.memoryAlertStart = memoryAlertStart
+        petView.cpuAlertStart = cpuAlertStart
         petView.needsDisplay = true
 
         let placeholder: String? = status == nil ? "· DSH 未运行" : (visibleTasks.isEmpty ? "· 待机中" : nil)
         let rows = visibleTasks.count
         let diskLine = diskText.isEmpty ? nil : diskText
-        let width = TaskListView.preferredWidth(tasks: visibleTasks, placeholder: placeholder, diskLine: diskLine)
-        let height = TaskListView.contentHeight(rowCount: rows, hasFooter: diskLine != nil)
+        let memoryLine = memoryText.isEmpty ? nil : memoryText
+        let cpuLine = cpuText.isEmpty ? nil : cpuText
+        let footerLines = (diskLine == nil ? 0 : 1) + (memoryLine == nil ? 0 : 1) + (cpuLine == nil ? 0 : 1)
+        let width = TaskListView.preferredWidth(
+            tasks: visibleTasks,
+            placeholder: placeholder,
+            diskLine: diskLine,
+            memoryLine: memoryLine,
+            cpuLine: cpuLine
+        )
+        let height = TaskListView.contentHeight(rowCount: rows, footerLines: footerLines)
         taskList.tasks = visibleTasks
         taskList.placeholder = placeholder
         taskList.diskLine = diskLine
         taskList.diskTone = diskTone
+        taskList.memoryLine = memoryLine
+        taskList.memoryTone = memoryTone
+        taskList.cpuLine = cpuLine
+        taskList.cpuTone = cpuTone
         taskList.frame = NSRect(origin: .zero, size: NSSize(width: width, height: height))
         taskList.needsDisplay = true
         if abs(taskPanel.frame.width - width) > 0.5 || abs(taskPanel.frame.height - height) > 0.5 {
@@ -969,6 +1160,53 @@ func renderSelfTest(to path: String) {
     print("rendered \(path)")
 }
 
+func renderListSelfTest(to path: String) {
+    let tasks = [
+        PetTask(
+            id: "render-running",
+            title: "在磁盘占用下添加内存占用监控",
+            state: "running",
+            waiting: nil,
+            since: nil,
+            finishedAt: nil
+        ),
+        PetTask(
+            id: "render-done",
+            title: "检查内存告警样式",
+            state: "done",
+            waiting: nil,
+            since: nil,
+            finishedAt: 0
+        ),
+    ]
+    let diskLine = "磁盘 87% 已用 · 剩 62.7 GB / 494 GB"
+    let memoryLine = "内存 62% 已用 · 9.97 GB / 16 GB"
+    let cpuLine = "CPU 23% 使用 · 8 核"
+    let width = TaskListView.preferredWidth(
+        tasks: tasks,
+        placeholder: nil,
+        diskLine: diskLine,
+        memoryLine: memoryLine,
+        cpuLine: cpuLine
+    )
+    let height = TaskListView.contentHeight(rowCount: tasks.count, footerLines: 3)
+    let view = TaskListView(frame: NSRect(origin: .zero, size: NSSize(width: width, height: height)))
+    let tone = Int(ProcessInfo.processInfo.environment["DSH_PET_RENDER_TONE"] ?? "") ?? 0
+    view.tasks = tasks
+    view.diskLine = diskLine
+    view.diskTone = tone
+    view.memoryLine = memoryLine
+    view.memoryTone = tone
+    view.cpuLine = cpuLine
+    view.cpuTone = tone
+    view.layoutSubtreeIfNeeded()
+    guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { exit(2) }
+    view.cacheDisplay(in: view.bounds, to: rep)
+    guard let data = rep.representation(using: .png, properties: [:]) else { exit(3) }
+    try? data.write(to: URL(fileURLWithPath: path))
+    print("rendered \(path)")
+}
+
 if CommandLine.arguments.contains("--disk-probe") {
     if let info = DiskProbe.read() {
         print("total=\(info.total) free=\(info.free)")
@@ -978,9 +1216,36 @@ if CommandLine.arguments.contains("--disk-probe") {
     exit(0)
 }
 
+if CommandLine.arguments.contains("--memory-probe") {
+    if let info = MemoryProbe.read() {
+        print("total=\(info.total) used=\(info.used)")
+    } else {
+        print("unavailable")
+    }
+    exit(0)
+}
+
+if CommandLine.arguments.contains("--cpu-probe") {
+    let probe = CPUProbe()
+    _ = probe.read()
+    usleep(500_000)
+    if let info = probe.read() {
+        print("usage=\(info.usagePercent) cores=\(info.cores)")
+    } else {
+        print("unavailable")
+    }
+    exit(0)
+}
+
 if let renderIndex = CommandLine.arguments.firstIndex(of: "--render"), renderIndex + 1 < CommandLine.arguments.count {
     _ = NSApplication.shared
     renderSelfTest(to: CommandLine.arguments[renderIndex + 1])
+    exit(0)
+}
+
+if let renderIndex = CommandLine.arguments.firstIndex(of: "--render-list"), renderIndex + 1 < CommandLine.arguments.count {
+    _ = NSApplication.shared
+    renderListSelfTest(to: CommandLine.arguments[renderIndex + 1])
     exit(0)
 }
 

@@ -20,6 +20,22 @@ with the Harness task list stacked right above it.
   - Below 20 GiB free the row turns orange (`空间不足`), below 8 GiB red
     (`空间严重不足`), and the pet does a short alert hop when the level worsens.
   - `--disk-probe` prints the raw total/free bytes without starting the UI.
+- **Memory monitor** — a second footer row right below the disk row shows the machine's
+  physical memory: `内存 62% 已用 · 9.97 GB / 16 GB`. It refreshes every 10 seconds.
+  - At 80% used the row turns orange (`内存偏高`), at 90% red (`内存紧张`), and the
+    pet does the same short alert hop when the level worsens.
+  - "Used" follows Activity Monitor's Memory Used: anonymous (internal minus purgeable)
+    + wired + compressed pages from `host_statistics64`; swap is not included. Sizes use
+    1024-based units.
+  - `--memory-probe` prints the raw total/used bytes without starting the UI.
+- **CPU monitor** — a third footer row below the memory row shows machine-wide CPU usage:
+  `CPU 23% 使用 · 10 核`. It refreshes every 5 seconds.
+  - At 80% the row turns orange (`CPU 偏高`), at 90% red (`CPU 紧张`), and the pet does
+    the same short alert hop when the level worsens.
+  - Usage is the busy tick delta (every state except idle) over the total tick delta,
+    summed across all cores from `host_processor_info`. The first sample only seeds the
+    baseline, so the row appears after the first refresh.
+  - `--cpu-probe` takes two samples 0.5s apart and prints `usage=<percent> cores=<n>`.
 - When DeepSeek Harness is not running the list shows `· DSH 未运行`.
 
 ## Data flow
@@ -75,4 +91,6 @@ General → Login Items**. The app has no Dock icon; it lives in the menu bar (p
 - The task list is a separate panel; clicking a completed row dismisses it, everything else
   in the list is read-only.
 - Debug logging is off unless `DSH_PET_DEBUG=1` is set.
-- `--render <path>` renders the pet view offscreen to a PNG for visual self-checks.
+- `--render <path>` renders the pet view offscreen to a PNG for visual self-checks;
+  `--render-list <path>` does the same for the task panel with all three footer rows.
+  Set `DSH_PET_RENDER_TONE=1` or `2` to preview the warning colors.
