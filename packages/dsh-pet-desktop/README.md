@@ -36,6 +36,25 @@ with the Harness task list stacked right above it.
     summed across all cores from `host_processor_info`. The first sample only seeds the
     baseline, so the row appears after the first refresh.
   - `--cpu-probe` takes two samples 0.5s apart and prints `usage=<percent> cores=<n>`.
+- **Hide the panel only** — right-click the task panel and choose `隐藏浮窗` to tuck away
+  just the task list and keep the pet. The pet menu and the menu bar menu offer
+  `显示浮窗` / `隐藏浮窗`; the state is persisted across launches.
+- **Screenshot** — the default global shortcut is `⇧⌘A` (record a new one or disable it in
+  `截图快捷键…`); you can also pick `截图` from the pet or menu bar menu. The pet and task
+  panel are hidden during the shot and restored afterwards.
+  - The display under the cursor is dimmed; drag to select a region, then annotate it.
+    Resize with the eight handles, drag the selection with the Move tool, or nudge it with
+    the arrow keys (Shift = 10 pt).
+  - Tools: rectangle, ellipse, arrow, pen, text and mosaic, with 7 colors and 3 sizes;
+    `⌘Z` undoes, `⇧⌘Z` / `⌘Y` redoes.
+  - Double-click inside the selection (or press `Enter` / `✓ 复制`) to copy the cropped PNG
+    to the clipboard. `保存` exports a PNG (default `~/Pictures/DSH Pet`) and keeps the
+    editor open; `Esc` cancels.
+  - The screenshot hotkey window records a new combination, restores the default or
+    disables the shortcut, and refuses combinations that clash with `⌥⌘P` or cannot be
+    registered.
+  - The first capture needs Screen Recording permission for DSH Pet in
+    **System Settings → Privacy & Security → Screen Recording** (restart the app after granting).
 - When DeepSeek Harness is not running the list shows `· DSH 未运行`.
 
 ## Data flow
@@ -61,8 +80,9 @@ open "dist/DSH Pet.app"
 
 `build.sh` extracts the 20x20 sprite grids from the retired web pet
 (`../dsh-pet/legacy/client.js`) into `Contents/Resources/sprites.json`, compiles
-`Sources/main.swift` with `swiftc`, and ad-hoc signs the bundle. Requires the Xcode command
-line tools; no Xcode project or third-party runtime.
+`Sources/*.swift` (`main.swift` plus the screenshot editor in `Screenshot.swift`) with
+`swiftc`, and ad-hoc signs the bundle. Requires the Xcode command line tools; no Xcode
+project or third-party runtime.
 
 To keep it around, move `DSH Pet.app` to `/Applications` and add it to **System Settings →
 General → Login Items**. The app has no Dock icon; it lives in the menu bar (paw icon).
@@ -72,10 +92,17 @@ General → Login Items**. The app has no Dock icon; it lives in the menu bar (p
 | Action | Result |
 | --- | --- |
 | Drag the pet | Move the floating window; the list and position follow |
-| Click / right-click the pet | Menu: avatars, clear completed, reset position, hide, quit |
+| Click / right-click the pet | Menu: avatars, clear completed, screenshot, screenshot hotkey, reset position, hide/show panel, hide pet, quit |
+| Right-click the task panel | `隐藏浮窗` — hide only the task panel; bring it back from the pet or menu bar menu |
 | Click a completed row | Acknowledge / dismiss it |
 | **⌥⌘P** (global) | Show / hide the pet from any app |
-| Menu bar paw | Show (`显示宠物`), hide, clear completed, reset position, quit |
+| **⇧⌘A** (default, configurable) or menu `截图` | Hide the pet and panel temporarily, then select a region and annotate |
+| Drag / release inside the shot overlay | Select a region, then edit annotations; move the selection or resize it with the eight handles |
+| Double-click selection / `Enter` / `✓ 复制` | Copy the annotated crop to the clipboard and close the overlay |
+| `保存` in the overlay | Save a PNG (default `~/Pictures/DSH Pet`); the overlay stays open |
+| `Esc` in the overlay | Cancel the shot and restore the pet and panel |
+| Menu `截图快捷键…` | Record a new hotkey, restore the default or disable it |
+| Menu bar paw | Show/hide pet, hide/show panel, screenshot, clear completed, reset position, screenshot hotkey, quit |
 
 ## Getting the pet back
 
@@ -94,3 +121,8 @@ General → Login Items**. The app has no Dock icon; it lives in the menu bar (p
 - `--render <path>` renders the pet view offscreen to a PNG for visual self-checks;
   `--render-list <path>` does the same for the task panel with all three footer rows.
   Set `DSH_PET_RENDER_TONE=1` or `2` to preview the warning colors.
+- `--render-shot <path>` renders the screenshot editor over a synthetic desktop image
+  (selection, annotations and toolbar) without capturing the real screen.
+- Capturing uses ScreenCaptureKit on macOS 14+ (legacy display capture on macOS 13) and
+  requires Screen Recording permission. The overlay covers only the display under the
+  cursor; there is no cross-display stitching, scrolling capture, OCR or GIF recording.

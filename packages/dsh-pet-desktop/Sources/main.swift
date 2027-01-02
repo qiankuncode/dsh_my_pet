@@ -1,6 +1,7 @@
 import Cocoa
 import Carbon
 import Foundation
+import ScreenCaptureKit
 
 let debugEnabled = ProcessInfo.processInfo.environment["DSH_PET_DEBUG"] == "1"
 
@@ -431,6 +432,7 @@ final class TaskListView: NSView {
     var cpuLine: String?
     var cpuTone: Int = 0
     var onDismiss: ((PetTask) -> Void)?
+    var onContextMenu: ((NSEvent) -> Void)?
 
     static let rowHeight: CGFloat = 22
     static let verticalPadding: CGFloat = 8
@@ -572,6 +574,10 @@ final class TaskListView: NSView {
         guard task.state == "done" else { return }
         onDismiss?(task)
     }
+
+    override func rightMouseDown(with event: NSEvent) {
+        onContextMenu?(event)
+    }
 }
 
 // MARK: - Controller
@@ -595,6 +601,7 @@ final class PetController: NSObject {
     private var celebrateStart: TimeInterval = 0
     private var petId: String = "pikachu"
     private var hidden = false
+    private var panelHidden = false
     private var stateDirty = false
     private var diskText: String = ""
     private var diskTone: Int = 0
@@ -611,6 +618,14 @@ final class PetController: NSObject {
     private let cpuProbe = CPUProbe()
     private var hotKeyRef: EventHotKeyRef?
     private var hotKeyHandler: EventHandlerRef?
+    private var shotHotKeyRef: EventHotKeyRef?
+    private var screenshotHotkey = ShotHotkey.defaultHotkey
+    private var screenshotHotkeyEnabled = true
+    private var shotHotkeyRegistered = false
+    private var screenshotActive = false
+    private var shotCapturing = false
+    private var shotSession: ScreenshotSession?
+    private var shotSettingsController: ScreenshotSettingsController?
 
     private let book = SpriteBook.load()
     private let defaults = UserDefaults.standard
@@ -624,6 +639,8 @@ final class PetController: NSObject {
 
     func start() {
         petId = defaults.string(forKey: "petId") ?? "pikachu"
+        panelHidden = defaults.bool(forKey: "taskPanelHidden")
+        loadScreenshotHotkey()
         loadState()
         buildPanel()
         buildTaskPanel()
@@ -635,6 +652,7 @@ final class PetController: NSObject {
         poll()
         startTimers()
         installHotKey()
+        registerScreenshotHotKey()
     }
 
     private func loadState() {
@@ -698,6 +716,7 @@ final class PetController: NSObject {
         taskPanel.sharingType = .readOnly
         taskList = TaskListView(frame: NSRect(origin: .zero, size: size))
         taskList.onDismiss = { [weak self] task in self?.dismiss(task) }
+        taskList.onContextMenu = { [weak self] event in self?.showPanelMenu(event: event) }
         taskPanel.contentView = taskList
     }
 
@@ -707,11 +726,20 @@ final class PetController: NSObject {
             button.image = NSImage(systemSymbolName: "pawprint.fill", accessibilityDescription: "DSH Pet")
             button.image?.isTemplate = true
         }
+        updateStatusMenu()
+    }
+
+    private func updateStatusMenu() {
+        guard statusItem != nil else { return }
         let menu = NSMenu()
         menu.addItem(actionItem("显示宠物 (⌥⌘P)", #selector(showPet)))
         menu.addItem(actionItem("隐藏宠物 (⌥⌘P)", #selector(hidePet)))
+        menu.addItem(actionItem(panelHidden ? "显示浮窗" : "隐藏浮窗", #selector(togglePanel)))
+        menu.addItem(actionItem(shotMenuTitle(), #selector(startScreenshotAction)))
+        menu.addItem(.separator())
         menu.addItem(actionItem("清除已完成", #selector(dismissCompleted)))
         menu.addItem(actionItem("回到右下角", #selector(resetPositionAction)))
+        menu.addItem(actionItem("截图快捷键…", #selector(openShotSettingsAction)))
         menu.addItem(.separator())
         menu.addItem(actionItem("退出桌面宠物", #selector(quit)))
         statusItem.menu = menu
@@ -853,7 +881,14 @@ final class PetController: NSObject {
                 )
                 guard status == noErr, hotKeyID.signature == OSType(0x44534850) else { return noErr }
                 let controller = Unmanaged<PetController>.fromOpaque(userData).takeUnretainedValue()
-                controller.toggleVisible()
+                switch hotKeyID.id {
+                case 1:
+                    controller.toggleVisible()
+                case 2:
+                    controller.startScreenshot()
+                default:
+                    break
+                }
                 return noErr
             },
             1,
@@ -874,6 +909,7 @@ final class PetController: NSObject {
     }
 
     @objc private func toggleVisible() {
+        if screenshotActive { return }
         if hidden || !panel.isVisible {
             showPet()
         } else {
@@ -1039,7 +1075,7 @@ final class PetController: NSObject {
         if abs(taskPanel.frame.width - width) > 0.5 || abs(taskPanel.frame.height - height) > 0.5 {
             taskPanel.setContentSize(NSSize(width: width, height: height))
         }
-        if !hidden { taskPanel.orderFront(nil) }
+        if !hidden && !panelHidden && !screenshotActive { taskPanel.orderFront(nil) }
         layoutTaskPanel()
     }
 
@@ -1092,11 +1128,27 @@ final class PetController: NSObject {
         if visibleTasks.contains(where: { $0.state == "done" }) {
             menu.addItem(actionItem("清除已完成", #selector(dismissCompleted)))
         }
+        menu.addItem(actionItem(shotMenuTitle(), #selector(startScreenshotAction)))
+        menu.addItem(actionItem("截图快捷键…", #selector(openShotSettingsAction)))
         menu.addItem(actionItem("回到右下角", #selector(resetPositionAction)))
+        menu.addItem(actionItem(panelHidden ? "显示浮窗" : "隐藏浮窗", #selector(togglePanel)))
         menu.addItem(actionItem("隐藏宠物", #selector(hidePet)))
         menu.addItem(.separator())
         menu.addItem(actionItem("退出桌面宠物", #selector(quit)))
         NSMenu.popUpContextMenu(menu, with: event, for: petView)
+    }
+
+    private func showPanelMenu(event: NSEvent) {
+        let menu = NSMenu()
+        menu.addItem(actionItem("隐藏浮窗", #selector(hidePanel)))
+        NSMenu.popUpContextMenu(menu, with: event, for: taskList)
+    }
+
+    private func shotMenuTitle() -> String {
+        if screenshotHotkeyEnabled, shotHotkeyRegistered {
+            return "截图 (\(screenshotHotkey.label))"
+        }
+        return "截图"
     }
 
     @objc private func selectPet(_ sender: NSMenuItem) {
@@ -1116,6 +1168,33 @@ final class PetController: NSObject {
         if hidden { showPet() } else { layoutTaskPanel() }
     }
 
+    @objc private func togglePanel() {
+        if panelHidden {
+            showPanel()
+        } else {
+            hidePanel()
+        }
+    }
+
+    @objc private func hidePanel() {
+        panelHidden = true
+        taskPanel.orderOut(nil)
+        defaults.set(true, forKey: "taskPanelHidden")
+        updateStatusMenu()
+        debugLog("panel hidden")
+    }
+
+    private func showPanel() {
+        panelHidden = false
+        defaults.set(false, forKey: "taskPanelHidden")
+        if !hidden, !screenshotActive {
+            taskPanel.orderFront(nil)
+            refresh()
+        }
+        updateStatusMenu()
+        debugLog("panel shown")
+    }
+
     @objc private func hidePet() {
         hidden = true
         taskPanel.orderOut(nil)
@@ -1125,8 +1204,249 @@ final class PetController: NSObject {
     @objc private func showPet() {
         hidden = false
         panel.orderFront(nil)
-        taskPanel.orderFront(nil)
         refresh()
+        updateStatusMenu()
+    }
+
+    // MARK: - Screenshot
+
+    private func loadScreenshotHotkey() {
+        if defaults.object(forKey: "screenshotHotkeyEnabled") != nil {
+            screenshotHotkeyEnabled = defaults.bool(forKey: "screenshotHotkeyEnabled")
+        }
+        if let code = defaults.object(forKey: "screenshotHotkeyKeyCode") as? NSNumber,
+           let modifiers = defaults.object(forKey: "screenshotHotkeyModifiers") as? NSNumber {
+            let candidate = ShotHotkey(
+                keyCode: code.uint32Value,
+                modifiers: modifiers.uint32Value
+            )
+            if ShotHotkey.validate(candidate) == nil {
+                screenshotHotkey = candidate
+            }
+        }
+    }
+
+    private func registerShotEventHotKey(_ hotkey: ShotHotkey) -> EventHotKeyRef? {
+        var ref: EventHotKeyRef?
+        let hotKeyID = EventHotKeyID(signature: OSType(0x44534850), id: 2)
+        let status = RegisterEventHotKey(
+            hotkey.keyCode,
+            hotkey.modifiers,
+            hotKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &ref
+        )
+        return status == noErr ? ref : nil
+    }
+
+    @discardableResult
+    private func registerScreenshotHotKey() -> Bool {
+        if let ref = shotHotKeyRef {
+            UnregisterEventHotKey(ref)
+            shotHotKeyRef = nil
+        }
+        shotHotkeyRegistered = false
+        if screenshotHotkeyEnabled, let ref = registerShotEventHotKey(screenshotHotkey) {
+            shotHotKeyRef = ref
+            shotHotkeyRegistered = true
+        }
+        debugLog(
+            "screenshot hotkey enabled=\(screenshotHotkeyEnabled) registered=\(shotHotkeyRegistered) key=\(screenshotHotkey.label)"
+        )
+        updateStatusMenu()
+        return shotHotkeyRegistered
+    }
+
+    func applyScreenshotHotkey(_ hotkey: ShotHotkey?) -> String? {
+        guard let hotkey else {
+            screenshotHotkeyEnabled = false
+            if let ref = shotHotKeyRef {
+                UnregisterEventHotKey(ref)
+                shotHotKeyRef = nil
+            }
+            shotHotkeyRegistered = false
+            defaults.set(false, forKey: "screenshotHotkeyEnabled")
+            updateStatusMenu()
+            debugLog("screenshot hotkey disabled")
+            return nil
+        }
+        if let reason = ShotHotkey.validate(hotkey) {
+            return reason
+        }
+        if screenshotHotkeyEnabled, shotHotkeyRegistered, screenshotHotkey == hotkey {
+            return nil
+        }
+        if let ref = shotHotKeyRef {
+            UnregisterEventHotKey(ref)
+            shotHotKeyRef = nil
+        }
+        shotHotkeyRegistered = false
+        if let ref = registerShotEventHotKey(hotkey) {
+            shotHotKeyRef = ref
+            shotHotkeyRegistered = true
+            screenshotHotkey = hotkey
+            screenshotHotkeyEnabled = true
+            defaults.set(true, forKey: "screenshotHotkeyEnabled")
+            defaults.set(Int(hotkey.keyCode), forKey: "screenshotHotkeyKeyCode")
+            defaults.set(Int(hotkey.modifiers), forKey: "screenshotHotkeyModifiers")
+            updateStatusMenu()
+            debugLog("screenshot hotkey set to \(hotkey.label)")
+            return nil
+        }
+        if screenshotHotkeyEnabled, let ref = registerShotEventHotKey(screenshotHotkey) {
+            shotHotKeyRef = ref
+            shotHotkeyRegistered = true
+        }
+        updateStatusMenu()
+        return "快捷键注册失败，可能已被其他软件占用"
+    }
+
+    @objc private func openShotSettingsAction() {
+        if let existing = shotSettingsController {
+            existing.showWindow()
+            return
+        }
+        let controller = ScreenshotSettingsController(
+            currentHotkey: screenshotHotkeyEnabled ? screenshotHotkey : nil,
+            registered: shotHotkeyRegistered,
+            onApply: { [weak self] hotkey in
+                self?.applyScreenshotHotkey(hotkey) ?? "设置窗口无效"
+            }
+        )
+        shotSettingsController = controller
+        controller.showWindow()
+    }
+
+    @objc private func startScreenshotAction() {
+        startScreenshot()
+    }
+
+    func startScreenshot() {
+        if let session = shotSession, session.isOpen {
+            session.show()
+            return
+        }
+        if shotCapturing || screenshotActive { return }
+        guard CGPreflightScreenCaptureAccess() else {
+            CGRequestScreenCaptureAccess()
+            showScreenRecordingAlert()
+            return
+        }
+        screenshotActive = true
+        shotCapturing = true
+        panel.orderOut(nil)
+        taskPanel.orderOut(nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+            self?.captureScreenshot()
+        }
+    }
+
+    private func captureScreenshot() {
+        defer { shotCapturing = false }
+        guard let screen = screenUnderCursor() ?? NSScreen.main else {
+            screenshotEnded()
+            return
+        }
+        guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+            screenshotEnded()
+            return
+        }
+        let displayID = CGDirectDisplayID(number.uint32Value)
+        captureDisplayImage(displayID: displayID) { [weak self] image in
+            guard let self else { return }
+            guard let image else {
+                self.screenshotEnded()
+                self.showScreenshotFailedAlert()
+                return
+            }
+            let scale = CGFloat(image.width) / max(1, screen.frame.width)
+            let nsImage = NSImage(cgImage: image, size: screen.frame.size)
+            let label = self.screenshotHotkeyEnabled && self.shotHotkeyRegistered ? self.screenshotHotkey.label : ""
+            let session = ScreenshotSession(
+                screen: screen,
+                image: nsImage,
+                pixelScale: scale,
+                hotkeyLabel: label,
+                onEnd: { [weak self] in self?.screenshotEnded() }
+            )
+            self.shotSession = session
+            session.show()
+        }
+    }
+
+    private func captureDisplayImage(displayID: CGDirectDisplayID, completion: @escaping (CGImage?) -> Void) {
+        if #available(macOS 14.0, *) {
+            Task {
+                do {
+                    let content = try await SCShareableContent.excludingDesktopWindows(
+                        false,
+                        onScreenWindowsOnly: true
+                    )
+                    guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
+                        await MainActor.run { completion(nil) }
+                        return
+                    }
+                    let filter = SCContentFilter(display: display, excludingWindows: [])
+                    let configuration = SCStreamConfiguration()
+                    configuration.width = display.width
+                    configuration.height = display.height
+                    configuration.showsCursor = false
+                    let image = try await SCScreenshotManager.captureImage(
+                        contentFilter: filter,
+                        configuration: configuration
+                    )
+                    await MainActor.run { completion(image) }
+                } catch {
+                    debugLog("screenshot capture failed: \(error.localizedDescription)")
+                    await MainActor.run { completion(nil) }
+                }
+            }
+        } else {
+            // macOS 13 fallback. The legacy symbol is resolved dynamically so the
+            // project still compiles against SDKs that mark it unavailable.
+            typealias LegacyDisplayCapture = @convention(c) (CGDirectDisplayID) -> Unmanaged<CGImage>?
+            if let handle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY),
+               let symbol = dlsym(handle, "CGDisplayCreateImage") {
+                let capture = unsafeBitCast(symbol, to: LegacyDisplayCapture.self)
+                completion(capture(displayID)?.takeRetainedValue())
+            } else {
+                completion(nil)
+            }
+        }
+    }
+
+    private func screenUnderCursor() -> NSScreen? {
+        let point = NSEvent.mouseLocation
+        return NSScreen.screens.first { $0.frame.contains(point) }
+    }
+
+    private func screenshotEnded() {
+        shotSession = nil
+        screenshotActive = false
+        if !hidden {
+            panel.orderFront(nil)
+            refresh()
+        }
+        debugLog("screenshot session ended")
+    }
+
+    private func showScreenRecordingAlert() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "需要屏幕录制权限"
+        alert.informativeText = "请在「系统设置 → 隐私与安全性 → 屏幕录制」中允许 DSH Pet，然后重新截图。授权后可能需要重启 DSH Pet。"
+        alert.addButton(withTitle: "知道了")
+        alert.runModal()
+    }
+
+    private func showScreenshotFailedAlert() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "截图失败"
+        alert.informativeText = "未能获取屏幕画面。请确认 DSH Pet 拥有「屏幕录制」权限，或稍后重试。"
+        alert.addButton(withTitle: "知道了")
+        alert.runModal()
     }
 
     @objc private func quit() {
@@ -1246,6 +1566,14 @@ if let renderIndex = CommandLine.arguments.firstIndex(of: "--render"), renderInd
 if let renderIndex = CommandLine.arguments.firstIndex(of: "--render-list"), renderIndex + 1 < CommandLine.arguments.count {
     _ = NSApplication.shared
     renderListSelfTest(to: CommandLine.arguments[renderIndex + 1])
+    exit(0)
+}
+
+if let renderIndex = CommandLine.arguments.firstIndex(of: "--render-shot"), renderIndex + 1 < CommandLine.arguments.count {
+    _ = NSApplication.shared
+    if !renderShotSelfTest(to: CommandLine.arguments[renderIndex + 1]) {
+        exit(4)
+    }
     exit(0)
 }
 
