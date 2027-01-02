@@ -1353,13 +1353,16 @@ final class PetController: NSObject {
             return
         }
         let displayID = CGDirectDisplayID(number.uint32Value)
-        captureDisplayImage(displayID: displayID) { [weak self] image in
+        captureDisplayImage(displayID: displayID, pixelScale: screen.backingScaleFactor) { [weak self] image in
             guard let self else { return }
             guard let image else {
                 self.screenshotEnded()
                 self.showScreenshotFailedAlert()
                 return
             }
+            debugLog(
+                "screenshot captured pixels=\(image.width)x\(image.height) screenPoints=\(screen.frame.width)x\(screen.frame.height)"
+            )
             let scale = CGFloat(image.width) / max(1, screen.frame.width)
             let nsImage = NSImage(cgImage: image, size: screen.frame.size)
             let label = self.screenshotHotkeyEnabled && self.shotHotkeyRegistered ? self.screenshotHotkey.label : ""
@@ -1375,7 +1378,11 @@ final class PetController: NSObject {
         }
     }
 
-    private func captureDisplayImage(displayID: CGDirectDisplayID, completion: @escaping (CGImage?) -> Void) {
+    private func captureDisplayImage(
+        displayID: CGDirectDisplayID,
+        pixelScale: CGFloat,
+        completion: @escaping (CGImage?) -> Void
+    ) {
         if #available(macOS 14.0, *) {
             Task {
                 do {
@@ -1389,8 +1396,11 @@ final class PetController: NSObject {
                     }
                     let filter = SCContentFilter(display: display, excludingWindows: [])
                     let configuration = SCStreamConfiguration()
-                    configuration.width = display.width
-                    configuration.height = display.height
+                    // SCDisplay reports its size in points. Capture at the display's
+                    // physical pixel resolution so Retina screens are not upscaled
+                    // (2x points would otherwise produce a blurry 1x image).
+                    configuration.width = Int((CGFloat(display.width) * pixelScale).rounded())
+                    configuration.height = Int((CGFloat(display.height) * pixelScale).rounded())
                     configuration.showsCursor = false
                     let image = try await SCScreenshotManager.captureImage(
                         contentFilter: filter,

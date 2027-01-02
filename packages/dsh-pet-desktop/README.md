@@ -42,6 +42,9 @@ with the Harness task list stacked right above it.
 - **Screenshot** — the default global shortcut is `⇧⌘A` (record a new one or disable it in
   `截图快捷键…`); you can also pick `截图` from the pet or menu bar menu. The pet and task
   panel are hidden during the shot and restored afterwards.
+  - Captures at the display's backing pixel resolution (`points × backingScaleFactor`, e.g.
+    3456×2234 on a 1728×1117-point Retina screen), so both the overlay image and the
+    exported PNG stay sharp instead of upscaling a 1x capture.
   - The display under the cursor is dimmed; drag to select a region, then annotate it.
     Resize with the eight handles, drag the selection with the Move tool, or nudge it with
     the arrow keys (Shift = 10 pt).
